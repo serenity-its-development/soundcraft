@@ -68,9 +68,8 @@ thread_local! {
 #[derive(Clone)]
 pub struct Bridge {
     window: web_sys::Window,
-    parent: web_sys::Window,
-    /// The declared parent origin: the only target and the only sender.
-    origin: String,
+    /// The host's port, or the declared parent (`carrier.rs`).
+    carrier: crate::carrier::Carrier,
     app: String,
     version: String,
     opened: Rc<RefCell<Opened>>,
@@ -93,16 +92,11 @@ impl Bridge {
     /// `None` when the page is not framed, or declares no parent origin.
     pub fn new() -> Option<Self> {
         let window = web_sys::window()?;
-        let parent = window.parent().ok().flatten()?;
-        if js_sys::Object::is(&parent, &window) {
-            return None;
-        }
-        let declared = js_sys::Reflect::get(&window, &JsValue::from_str("__craftHost")).ok().filter(|d| d.is_object())?;
-        let origin = string(&declared, "parent").filter(|o| plain_origin(o))?;
+        let declared = crate::carrier::declared()?;
+        let carrier = crate::carrier::Carrier::find(&window, plain_origin)?;
         Some(Self {
             window,
-            parent,
-            origin,
+            carrier,
             app: string(&declared, "app").unwrap_or_else(|| "sound".into()),
             version: string(&declared, "version").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
             opened: Rc::default(),
@@ -116,11 +110,7 @@ impl Bridge {
     }
 
     fn post(&self, message: &js_sys::Object, transfer: Option<&JsValue>) -> Result<(), String> {
-        let sent = match transfer {
-            Some(t) => self.parent.post_message_with_transfer(message, &self.origin, &js_sys::Array::of1(t)),
-            None => self.parent.post_message(message, &self.origin),
-        };
-        sent.map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
+        self.carrier.post(message, transfer).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
     }
 
     pub fn post_ready(&self) {
@@ -174,7 +164,7 @@ impl Bridge {
     pub fn listen(&self, opens: Opens, runs: Runs, notices: Rc<RefCell<Vec<String>>>, ctx: egui::Context) {
         let bridge = self.clone();
         let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
-            if event.origin() != bridge.origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &bridge.parent)) {
+            if !bridge.carrier.heard(&event) {
                 return;
             }
             let data = event.data();
@@ -259,7 +249,7 @@ impl Bridge {
             }
             ctx.request_repaint();
         });
-        if self.window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok() {
+        if self.carrier.listen(&self.window, on_message.as_ref().unchecked_ref()) {
             // The listener lives as long as the page.
             on_message.forget();
         }
